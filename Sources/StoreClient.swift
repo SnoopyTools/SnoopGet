@@ -198,7 +198,7 @@ actor StoreClient {
         while true {
             var req = URLRequest(url: currentURL)
             req.httpMethod = "POST"
-            req.setValue("Configurator/2.17 (Macintosh; OperatingSystem X 11.0; 20A2411) AppleWebKit/0611.1.21",
+            req.setValue("Configurator/2.15 (Macintosh; OS X 10.12.6; 16G29) AppleWebKit/2603.3.8",
                          forHTTPHeaderField: "User-Agent")
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
