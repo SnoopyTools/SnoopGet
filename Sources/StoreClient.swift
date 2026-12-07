@@ -85,9 +85,11 @@ actor StoreClient {
             "why": "signIn",
         ]
 
-        // Start at the canonical host; Apple 30x-redirects to the account's regional
-        // pod and postPlist follows it manually, re-POSTing the body each hop.
-        let url = URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
+        // POST straight to the pod host ipatool uses: p25 without a 2FA code, p71 with
+        // one. The apex buy.itunes.apple.com 302s with no Location, so don't start there.
+        // postPlist still follows any Location-bearing redirect the pod issues.
+        let podPrefix = mfaCode == nil ? "p25-buy" : "p71-buy"
+        let url = URL(string: "https://\(podPrefix).itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
         let (data, http) = try await postPlist(to: url, body: body)
 
         guard let plist = parsePlist(data) else {
