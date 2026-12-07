@@ -1,4 +1,5 @@
 import SwiftUI
+import ApplePackage
 
 struct ContentView: View {
     @StateObject private var vm = StoreViewModel()
@@ -22,7 +23,13 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("SnoopGet")
-            .overlay { if vm.busy { ProgressView(vm.busyLabel).padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
+            .overlay {
+                if vm.busy {
+                    ProgressView(vm.busyLabel)
+                        .padding()
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
         }
     }
 
@@ -43,7 +50,7 @@ struct ContentView: View {
                 .disabled(vm.appleId.isEmpty || vm.password.isEmpty || vm.busy)
             }
             Section {
-                Text("Signs in to Apple's store directly. Credentials are sent only to Apple and kept in memory for this session — nothing is stored or sent anywhere else.")
+                Text("Signs in to Apple's store directly (SAP-signed, via ApplePackage). Credentials are sent only to Apple and kept in memory for this session.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         } else {
@@ -58,9 +65,6 @@ struct ContentView: View {
         Section("Find app") {
             TextField("Bundle id or app name", text: $vm.query)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
-            Picker("Country", selection: $vm.country) {
-                ForEach(["GB", "US", "IE", "DE", "FR", "JP"], id: \.self) { Text($0) }
-            }
             Button("Search") { Task { await vm.search() } }
                 .disabled(vm.query.isEmpty || vm.busy)
         }
@@ -70,11 +74,11 @@ struct ContentView: View {
         if !vm.results.isEmpty {
             Section("Results") {
                 Toggle("Splice purchase info (installable IPA)", isOn: $vm.splicePurchaseInfo)
-                ForEach(vm.results) { item in
-                    Button { Task { await vm.download(item) } } label: {
+                ForEach(vm.results) { app in
+                    Button { Task { await vm.download(app) } } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name).font(.headline)
-                            Text("\(item.bundleId) · v\(item.version)")
+                            Text(app.name).font(.headline)
+                            Text("\(app.bundleID) · v\(app.version)")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -92,66 +96,107 @@ final class StoreViewModel: ObservableObject {
     @Published var awaitingCode = false
 
     @Published var query = ""
-    @Published var country = "GB"
     @Published var splicePurchaseInfo = true
 
-    @Published var account: StoreAccount?
-    @Published var results: [AppStoreItem] = []
+    @Published var account: ApplePackage.Account?
+    @Published var results: [ApplePackage.Software] = []
     @Published var finishedIPA: URL?
 
     @Published var busy = false
     @Published var busyLabel = ""
     @Published var errorMessage: String?
 
-    private let client = StoreClient()
+    // The SAP session must be reused between the password step and the 2FA-code step.
+    private var authenticator: ApplePackage.Authenticator?
+
+    private var countryCode: String {
+        guard let account else { return "US" }
+        return ApplePackage.Configuration.countryCode(for: account.store) ?? "US"
+    }
 
     func signIn() async {
         await run("Signing in…") {
             do {
-                let acct = try await client.authenticate(
-                    appleId: appleId,
+                let session: ApplePackage.Authenticator
+                if let authenticator {
+                    session = authenticator
+                } else {
+                    session = try await ApplePackage.Authenticator()
+                    authenticator = session
+                }
+                let acct = try await session.authenticate(
+                    email: appleId,
                     password: password,
-                    mfaCode: awaitingCode ? mfaCode : nil)
+                    code: awaitingCode ? mfaCode : "")
                 account = acct
                 awaitingCode = false
-                password = ""; mfaCode = ""   // don't keep them around
-            } catch StoreError.needsTwoFactor {
+                authenticator = nil
+                password = ""; mfaCode = ""
+            } catch ApplePackage.AuthenticationError.verificationCodeRequired {
                 awaitingCode = true
-                errorMessage = StoreError.needsTwoFactor.errorDescription
+                errorMessage = "Enter the 6-digit code sent to your trusted device, then tap Verify."
             }
         }
     }
 
     func signOut() {
-        account = nil; results = []; finishedIPA = nil; awaitingCode = false
+        account = nil; results = []; finishedIPA = nil
+        awaitingCode = false; authenticator = nil
     }
 
     func search() async {
         await run("Searching…") {
-            results = try await client.lookup(query: query, country: country)
+            // Try an exact bundle-id lookup first, else a term search.
+            if query.contains("."), !query.contains(" "),
+               let app = try? await ApplePackage.Lookup.lookup(bundleID: query, countryCode: countryCode) {
+                results = [app]
+            } else {
+                results = try await ApplePackage.Searcher.search(
+                    term: query, countryCode: countryCode, limit: 20, entityType: .iPhone)
+            }
         }
     }
 
-    func download(_ item: AppStoreItem) async {
-        guard let account else { return }
+    func download(_ app: ApplePackage.Software) async {
+        guard var acct = account else { return }
         finishedIPA = nil
         await run("Requesting…") {
-            let info = try await client.requestDownload(account: account, adamId: item.id)
-            busyLabel = "Downloading 0%"
-            let ipa = try await IPAWriter.download(
-                info,
-                appName: item.name,
-                splicePurchaseInfo: splicePurchaseInfo,
-                progress: { p in Task { @MainActor in self.busyLabel = "Downloading \(Int(p * 100))%" } })
-            finishedIPA = ipa
+            let output = try await ApplePackage.Download.download(
+                account: &acct, app: app, entityType: .iPhone)
+            account = acct   // token may have rotated
+
+            busyLabel = "Downloading…"
+            let ipaURL = try await fetchToDocuments(
+                urlString: output.downloadURL,
+                name: app.name,
+                version: output.bundleShortVersionString)
+
+            if splicePurchaseInfo {
+                busyLabel = "Finalizing…"
+                try await ApplePackage.SignatureInjector.inject(
+                    sinfs: output.sinfs,
+                    iTunesMetadata: output.iTunesMetadata,
+                    into: ipaURL.path)
+            }
+            finishedIPA = ipaURL
         }
+    }
+
+    private func fetchToDocuments(urlString: String, name: String, version: String) async throws -> URL {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
+        let (tempURL, _) = try await URLSession.shared.download(from: url)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let safeName = name.replacingOccurrences(of: "/", with: "_")
+        let dest = docs.appendingPathComponent("\(safeName)_\(version).ipa")
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        return dest
     }
 
     private func run(_ label: String, _ work: () async throws -> Void) async {
         busy = true; busyLabel = label; errorMessage = nil
         defer { busy = false }
         do { try await work() }
-        catch let e as StoreError { if case .needsTwoFactor = e {} else { errorMessage = e.errorDescription } }
-        catch { errorMessage = error.localizedDescription }
+        catch { errorMessage = errorMessage ?? error.localizedDescription }
     }
 }

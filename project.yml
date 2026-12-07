@@ -4,9 +4,9 @@ options:
   deploymentTarget:
     iOS: "16.0"
 packages:
-  ZIPFoundation:
-    url: https://github.com/weichsel/ZIPFoundation
-    from: "0.9.19"
+  ApplePackage:
+    url: https://github.com/Lakr233/ApplePackage
+    exactVersion: 2.0.3
 targets:
   SnoopGet:
     type: application
@@ -14,7 +14,8 @@ targets:
     sources:
       - Sources
     dependencies:
-      - package: ZIPFoundation
+      - package: ApplePackage
+        product: ApplePackage
     info:
       path: Sources/Info.plist
       properties:
