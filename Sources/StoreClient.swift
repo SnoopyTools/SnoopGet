@@ -85,11 +85,8 @@ actor StoreClient {
             "why": "signIn",
         ]
 
-        // POST straight to the pod host ipatool uses: p25 without a 2FA code, p71 with
-        // one. The apex buy.itunes.apple.com 302s with no Location, so don't start there.
-        // postPlist still follows any Location-bearing redirect the pod issues.
-        let podPrefix = mfaCode == nil ? "p25-buy" : "p71-buy"
-        let url = URL(string: "https://\(podPrefix).itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
+        // ipatool's real endpoint: the apex, with manual redirect following.
+        let url = URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
         let (data, http) = try await postPlist(to: url, body: body)
 
         guard let plist = parsePlist(data) else {
@@ -103,20 +100,30 @@ actor StoreClient {
         let failureType = plist["failureType"] as? String ?? ""
         let customerMessage = plist["customerMessage"] as? String ?? ""
 
-        if mfaCode == nil, needsTwoFactor(failureType: failureType, message: customerMessage) {
-            throw StoreError.needsTwoFactor
+        // ipatool's 2FA tell: empty failureType + this exact customerMessage.
+        let badLoginMessage = "MZFinance.BadLogin.Configurator_message"
+        if failureType.isEmpty, customerMessage == badLoginMessage {
+            if mfaCode == nil { throw StoreError.needsTwoFactor }
+            throw StoreError.badCredentials("Apple didn't accept that code — request a fresh 2FA code and try again.")
         }
 
-        guard let dsPersonId = stringValue(plist["dsPersonId"]),
-              let passwordToken = plist["passwordToken"] as? String else {
-            if !customerMessage.isEmpty { throw StoreError.badCredentials(customerMessage) }
-            if !failureType.isEmpty { throw StoreError.server("failureType=\(failureType)") }
-            // Parsed a plist but it has none of the expected keys — show its keys.
+        // -5000 = invalid credentials.
+        if failureType == "-5000" {
+            throw StoreError.badCredentials("Incorrect Apple ID or password.")
+        }
+        if !failureType.isEmpty {
+            throw StoreError.server(customerMessage.isEmpty ? "failureType=\(failureType)" : customerMessage)
+        }
+
+        // DSID can come from the body, the X-Dsid header, or the mz_at cookie.
+        let dsPersonId = stringValue(plist["dsPersonId"])
+            ?? http.value(forHTTPHeaderField: "X-Dsid")
+        guard let dsPersonId, let passwordToken = plist["passwordToken"] as? String, !passwordToken.isEmpty else {
             let keys = plist.keys.sorted().joined(separator: ", ")
-            throw StoreError.server("HTTP \(http.statusCode), plist without login fields. Keys: [\(keys)]")
+            throw StoreError.server("HTTP \(http.statusCode), no credentials in response. Keys: [\(keys)]")
         }
 
-        let host = http.url?.host ?? "p25-buy.itunes.apple.com"
+        let host = http.url?.host ?? "buy.itunes.apple.com"
         return StoreAccount(dsPersonId: dsPersonId, passwordToken: passwordToken, storefrontHost: host)
     }
 
@@ -171,13 +178,6 @@ actor StoreClient {
 
     // MARK: - Internals
 
-    private func needsTwoFactor(failureType: String, message: String) -> Bool {
-        let m = message.lowercased()
-        if m.contains("verification code") || m.contains("two-factor") || m.contains("two factor") { return true }
-        // Apple's MFA tell: empty failureType but a non-empty customer message.
-        return failureType.isEmpty && !message.isEmpty
-    }
-
     private func parsePlist(_ data: Data) -> [String: Any]? {
         (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
     }
@@ -201,9 +201,9 @@ actor StoreClient {
         while true {
             var req = URLRequest(url: currentURL)
             req.httpMethod = "POST"
-            req.setValue("Configurator/2.15 (Macintosh; OS X 10.12.6; 16G29) AppleWebKit/2603.3.8",
+            req.setValue("Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6",
                          forHTTPHeaderField: "User-Agent")
-            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/x-apple-plist", forHTTPHeaderField: "Content-Type")
             for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
             req.httpBody = bodyData
 
