@@ -26,15 +26,16 @@ jobs:
             -project SnoopGet.xcodeproj \
             -scheme SnoopGet \
             -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SnoopGet.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            clean build
+            clean archive
 
       - name: Package .ipa
         run: |
-          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n1)
-          echo "Found app: $APP"
+          APP="build/SnoopGet.xcarchive/Products/Applications/SnoopGet.app"
+          echo "App: $APP"
+          echo "Embedded frameworks:"; ls -lh "$APP/Frameworks" || true
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qr SnoopGet.ipa Payload
