@@ -91,10 +91,10 @@ actor StoreClient {
         let (data, http) = try await postPlist(to: url, body: body)
 
         guard let plist = parsePlist(data) else {
-            // Diagnostic: surface what Apple actually sent so we can fix precisely.
-            let snippet = String(data: data.prefix(220), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "<\(data.count) bytes, non-text>"
-            throw StoreError.server("HTTP \(http.statusCode), not a plist. Body starts: \(snippet)")
+            // Diagnostic: surface status, final URL and redirect target so we can fix precisely.
+            let loc = http.value(forHTTPHeaderField: "Location") ?? "(no Location header)"
+            let finalURL = http.url?.absoluteString ?? "?"
+            throw StoreError.server("HTTP \(http.statusCode) at \(finalURL) | Location=\(loc)")
         }
 
         let failureType = plist["failureType"] as? String ?? ""
