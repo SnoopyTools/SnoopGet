@@ -4,22 +4,27 @@ import Foundation
 /// protocol ipatool / Apple Configurator use. All requests go ONLY to Apple hosts;
 /// credentials live in memory for the session and are never logged or persisted.
 ///
-/// NOTE: these endpoints, headers and the exact field names are undocumented and
-/// shift over time. The wire format below matches the widely-replicated ipatool
-/// behaviour, but expect to tweak header strings / failureType matching against
-/// live responses. Everything here is plain HTTPS + plists — no private entitlements.
+/// NOTE: these endpoints/headers are undocumented and shift over time. If sign-in
+/// fails, the thrown error now includes the HTTP status + a short body snippet so
+/// the exact failure is visible instead of a generic "unexpected response".
 actor StoreClient {
 
-    // A single session so Set-Cookie from auth carries into the download request.
     private let session: URLSession
+    private let redirectReplayer = RedirectReplayer()
     private let guid: String
 
     init() {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = HTTPCookieStorage.shared
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
-        self.session = URLSession(configuration: config)
+        config.httpAdditionalHeaders = [
+            "Accept": "*/*",
+            "Accept-Language": "en-us",
+        ]
+        self.session = URLSession(configuration: config,
+                                  delegate: redirectReplayer,
+                                  delegateQueue: nil)
         self.guid = StoreClient.stableGUID()
     }
 
@@ -27,8 +32,7 @@ actor StoreClient {
 
     /// Resolve a bundle id (or free-text name) to a numeric adamId via the PUBLIC iTunes API.
     func lookup(query: String, country: String) async throws -> [AppStoreItem] {
-        var comps = URLComponents(string: "https://itunes.apple.com/search")!
-        // If it looks like a reverse-DNS bundle id, use /lookup; else /search.
+        var comps: URLComponents
         let looksLikeBundleId = query.contains(".") && !query.contains(" ")
         if looksLikeBundleId {
             comps = URLComponents(string: "https://itunes.apple.com/lookup")!
@@ -37,6 +41,7 @@ actor StoreClient {
                 .init(name: "country", value: country),
             ]
         } else {
+            comps = URLComponents(string: "https://itunes.apple.com/search")!
             comps.queryItems = [
                 .init(name: "term", value: query),
                 .init(name: "country", value: country),
@@ -80,30 +85,35 @@ actor StoreClient {
             "why": "signIn",
         ]
 
-        // Start at the generic buy host; Apple 302s us to a regional p##-buy host.
-        let startURL = URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
-        let (data, response) = try await postPlist(to: startURL, body: body)
+        // Go straight to a regional host; `buy.itunes.apple.com` 302s here anyway and
+        // the delegate replays the POST body if a redirect still happens.
+        let url = URL(string: "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
+        let (data, http) = try await postPlist(to: url, body: body)
 
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw StoreError.malformedResponse
+        guard let plist = parsePlist(data) else {
+            // Diagnostic: surface what Apple actually sent so we can fix precisely.
+            let snippet = String(data: data.prefix(220), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "<\(data.count) bytes, non-text>"
+            throw StoreError.server("HTTP \(http.statusCode), not a plist. Body starts: \(snippet)")
         }
 
         let failureType = plist["failureType"] as? String ?? ""
         let customerMessage = plist["customerMessage"] as? String ?? ""
 
-        // 2FA detection: Apple returns an empty/failure body whose message asks for the code.
         if mfaCode == nil, needsTwoFactor(failureType: failureType, message: customerMessage) {
             throw StoreError.needsTwoFactor
         }
 
-        guard let dsPersonId = (plist["dsPersonId"] as? String) ?? (plist["dsPersonId"] as? Int).map(String.init),
+        guard let dsPersonId = stringValue(plist["dsPersonId"]),
               let passwordToken = plist["passwordToken"] as? String else {
             if !customerMessage.isEmpty { throw StoreError.badCredentials(customerMessage) }
-            if !failureType.isEmpty { throw StoreError.server(failureType) }
-            throw StoreError.malformedResponse
+            if !failureType.isEmpty { throw StoreError.server("failureType=\(failureType)") }
+            // Parsed a plist but it has none of the expected keys — show its keys.
+            let keys = plist.keys.sorted().joined(separator: ", ")
+            throw StoreError.server("HTTP \(http.statusCode), plist without login fields. Keys: [\(keys)]")
         }
 
-        let host = response.url?.host ?? "buy.itunes.apple.com"
+        let host = http.url?.host ?? "p25-buy.itunes.apple.com"
         return StoreAccount(dsPersonId: dsPersonId, passwordToken: passwordToken, storefrontHost: host)
     }
 
@@ -115,21 +125,20 @@ actor StoreClient {
             "guid": guid,
             "salableAdamId": String(adamId),
         ]
-        var extraHeaders = [
+        let extraHeaders = [
             "X-Dsid": account.dsPersonId,
             "iCloud-DSID": account.dsPersonId,
-            "X-Apple-Store-Front": "", // left blank; Apple infers from the session cookies
+            "X-Token": account.passwordToken,
         ]
-        extraHeaders["X-Token"] = account.passwordToken
 
-        let (data, _) = try await postPlist(to: url, body: body, extraHeaders: extraHeaders)
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw StoreError.malformedResponse
+        let (data, http) = try await postPlist(to: url, body: body, extraHeaders: extraHeaders)
+        guard let plist = parsePlist(data) else {
+            let snippet = String(data: data.prefix(220), encoding: .utf8) ?? "<non-text>"
+            throw StoreError.server("HTTP \(http.statusCode) on download, not a plist. Body: \(snippet)")
         }
 
         if let failureType = plist["failureType"] as? String, !failureType.isEmpty {
             let msg = plist["customerMessage"] as? String ?? failureType
-            // 9610 / "license" -> you don't own it yet.
             if msg.lowercased().contains("license") || failureType == "9610" {
                 throw StoreError.licenseRequired
             }
@@ -161,10 +170,20 @@ actor StoreClient {
 
     private func needsTwoFactor(failureType: String, message: String) -> Bool {
         let m = message.lowercased()
-        return m.contains("verification code")
-            || m.contains("two-factor")
-            || m.contains("code")
-            || failureType == "" && !message.isEmpty // empty failureType + a message is the usual MFA tell
+        if m.contains("verification code") || m.contains("two-factor") || m.contains("two factor") { return true }
+        // Apple's MFA tell: empty failureType but a non-empty customer message.
+        return failureType.isEmpty && !message.isEmpty
+    }
+
+    private func parsePlist(_ data: Data) -> [String: Any]? {
+        (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+    }
+
+    private func stringValue(_ any: Any?) -> String? {
+        if let s = any as? String { return s }
+        if let i = any as? Int { return String(i) }
+        if let n = any as? NSNumber { return n.stringValue }
+        return nil
     }
 
     private func postPlist(to url: URL,
@@ -174,17 +193,16 @@ actor StoreClient {
         req.httpMethod = "POST"
         req.setValue("Configurator/2.17 (Macintosh; OperatingSystem X 11.0; 20A2411) AppleWebKit/0611.1.21",
                      forHTTPHeaderField: "User-Agent")
-        req.setValue("application/x-apple-plist", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
         req.httpBody = try PropertyListSerialization.data(fromPropertyList: body, format: .xml, options: 0)
 
         let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw StoreError.malformedResponse }
-        return (data, http)
+        guard let httpResp = response as? HTTPURLResponse else { throw StoreError.malformedResponse }
+        return (data, httpResp)
     }
 
-    /// A stable 16-hex-char GUID (historically a MAC address). Apple ties the session
-    /// to it, so we generate once and reuse. Kept in UserDefaults, not sensitive.
+    /// A stable 16-hex-char GUID (historically a MAC). Apple ties the session to it.
     private static func stableGUID() -> String {
         let key = "SnoopGet.guid"
         if let existing = UserDefaults.standard.string(forKey: key) { return existing }
@@ -193,5 +211,31 @@ actor StoreClient {
         let guid = bytes.map { String(format: "%02X", $0) }.joined()
         UserDefaults.standard.set(guid, forKey: key)
         return guid
+    }
+}
+
+/// Re-applies the POST method + body when Apple 302-redirects the login request.
+/// Without this, URLSession turns the redirect into a bodyless GET and Apple returns
+/// a non-plist page -> "unexpected response".
+final class RedirectReplayer: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let original = task.originalRequest,
+              original.httpMethod == "POST" else {
+            completionHandler(request)
+            return
+        }
+        var newReq = request
+        newReq.httpMethod = "POST"
+        newReq.httpBody = original.httpBody
+        for header in ["Content-Type", "User-Agent", "X-Dsid", "iCloud-DSID", "X-Token"] {
+            if let v = original.value(forHTTPHeaderField: header) {
+                newReq.setValue(v, forHTTPHeaderField: header)
+            }
+        }
+        completionHandler(newReq)
     }
 }
