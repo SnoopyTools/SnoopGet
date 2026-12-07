@@ -85,9 +85,9 @@ actor StoreClient {
             "why": "signIn",
         ]
 
-        // Go straight to a regional host; `buy.itunes.apple.com` 302s here anyway and
-        // the delegate replays the POST body if a redirect still happens.
-        let url = URL(string: "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
+        // Start at the canonical host; Apple 30x-redirects to the account's regional
+        // pod and postPlist follows it manually, re-POSTing the body each hop.
+        let url = URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=\(guid)")!
         let (data, http) = try await postPlist(to: url, body: body)
 
         guard let plist = parsePlist(data) else {
@@ -189,17 +189,35 @@ actor StoreClient {
     private func postPlist(to url: URL,
                            body: [String: Any],
                            extraHeaders: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("Configurator/2.17 (Macintosh; OperatingSystem X 11.0; 20A2411) AppleWebKit/0611.1.21",
-                     forHTTPHeaderField: "User-Agent")
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        req.httpBody = try PropertyListSerialization.data(fromPropertyList: body, format: .xml, options: 0)
+        let bodyData = try PropertyListSerialization.data(fromPropertyList: body, format: .xml, options: 0)
 
-        let (data, response) = try await session.data(for: req)
-        guard let httpResp = response as? HTTPURLResponse else { throw StoreError.malformedResponse }
-        return (data, httpResp)
+        // Follow 30x redirects manually so the POST method + body always survive.
+        // (URLSession downgrades redirected POSTs to GET and drops the body.)
+        var currentURL = url
+        var hops = 0
+        while true {
+            var req = URLRequest(url: currentURL)
+            req.httpMethod = "POST"
+            req.setValue("Configurator/2.17 (Macintosh; OperatingSystem X 11.0; 20A2411) AppleWebKit/0611.1.21",
+                         forHTTPHeaderField: "User-Agent")
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            req.httpBody = bodyData
+
+            let (data, response) = try await session.data(for: req)
+            guard let httpResp = response as? HTTPURLResponse else { throw StoreError.malformedResponse }
+
+            let redirectCodes: Set<Int> = [301, 302, 303, 307, 308]
+            if redirectCodes.contains(httpResp.statusCode),
+               hops < 5,
+               let location = httpResp.value(forHTTPHeaderField: "Location"),
+               let next = URL(string: location, relativeTo: currentURL)?.absoluteURL {
+                currentURL = next
+                hops += 1
+                continue
+            }
+            return (data, httpResp)
+        }
     }
 
     /// A stable 16-hex-char GUID (historically a MAC). Apple ties the session to it.
@@ -214,28 +232,19 @@ actor StoreClient {
     }
 }
 
-/// Re-applies the POST method + body when Apple 302-redirects the login request.
-/// Without this, URLSession turns the redirect into a bodyless GET and Apple returns
-/// a non-plist page -> "unexpected response".
+/// For POST requests, cancel URLSession's automatic redirect (return nil) so that
+/// `postPlist` can follow the 30x itself and keep the method + body intact. GET
+/// requests (the public iTunes lookup) follow redirects normally.
 final class RedirectReplayer: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession,
                     task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let original = task.originalRequest,
-              original.httpMethod == "POST" else {
+        if task.originalRequest?.httpMethod == "POST" {
+            completionHandler(nil)   // stop here; postPlist re-issues the POST manually
+        } else {
             completionHandler(request)
-            return
         }
-        var newReq = request
-        newReq.httpMethod = "POST"
-        newReq.httpBody = original.httpBody
-        for header in ["Content-Type", "User-Agent", "X-Dsid", "iCloud-DSID", "X-Token"] {
-            if let v = original.value(forHTTPHeaderField: header) {
-                newReq.setValue(v, forHTTPHeaderField: header)
-            }
-        }
-        completionHandler(newReq)
     }
 }
