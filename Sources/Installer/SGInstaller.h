@@ -12,6 +12,7 @@ typedef void (*sg_progress_fn)(double fraction, const char *stage, void *ctx);
 /// Returns NULL on success, or a malloc'd error string (free with sg_free).
 char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
                      const char *device_ip, const char *staging_name,
+                     const char *bundle_id,
                      sg_progress_fn progress, void *ctx);
 
 /// Quick check that the VPN + pairing file reach lockdown. NULL = OK.

@@ -65,6 +65,7 @@ static void install_cb(uint64_t percent, void *c) {
 
 char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
                      const char *device_ip, const char *staging_name,
+                     const char *bundle_id,
                      sg_progress_fn progress, void *ctx) {
     IdeviceProviderHandle *provider = NULL;
     AfcClientHandle *afc = NULL;
@@ -74,8 +75,10 @@ char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
     uint8_t *buf = NULL;
     char *err = NULL;
     IdeviceFfiError *e = NULL;
+    plist_t opts = NULL;
     char dest[512];
-    snprintf(dest, sizeof(dest), "/PublicStaging/%s", staging_name);
+    // AFC paths are relative to the Media jail (no leading slash), as idevice does.
+    snprintf(dest, sizeof(dest), "PublicStaging/%s", staging_name);
 
     if ((err = make_provider(pairing_path, device_ip, &provider))) goto done;
 
@@ -83,8 +86,20 @@ char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
     e = afc_client_connect(provider, &afc);
     if (e) { err = errf("Can't reach the device's file service (is the VPN on?)", e); goto done; }
 
-    e = afc_make_directory(afc, "/PublicStaging");
-    if (e) idevice_error_free(e); // already exists is fine
+    // Only create PublicStaging if it's missing; a failed mkdir can leave the
+    // AFC stream unusable.
+    {
+        AfcFileInfo info;
+        memset(&info, 0, sizeof(info));
+        e = afc_get_file_info(afc, "PublicStaging", &info);
+        if (e) {
+            idevice_error_free(e);
+            e = afc_make_directory(afc, "PublicStaging");
+            if (e) { err = errf("Couldn't create PublicStaging", e); goto done; }
+        } else {
+            afc_file_info_free(&info);
+        }
+    }
 
     in = fopen(ipa_path, "rb");
     if (!in) { err = errf("Couldn't open the IPA", NULL); goto done; }
@@ -93,7 +108,16 @@ char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
     fseek(in, 0, SEEK_SET);
 
     e = afc_file_open(afc, dest, AfcWrOnly, &file);
-    if (e) { err = errf("Couldn't create staging file", e); goto done; }
+    if (e) {
+        // Retry once on a fresh AFC connection.
+        idevice_error_free(e);
+        afc_client_free(afc);
+        afc = NULL;
+        e = afc_client_connect(provider, &afc);
+        if (e) { err = errf("Can't reconnect to the device's file service", e); goto done; }
+        e = afc_file_open(afc, dest, AfcWrOnly, &file);
+        if (e) { err = errf("Couldn't create staging file", e); goto done; }
+    }
 
     buf = malloc(CHUNK);
     if (!buf) { err = errf("Out of memory", NULL); goto done; }
@@ -113,8 +137,12 @@ char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
     e = installation_proxy_connect(provider, &inst);
     if (e) { err = errf("Can't reach the installer service", e); goto done; }
 
+    if (bundle_id && *bundle_id) {
+        opts = plist_new_dict();
+        plist_dict_set_item(opts, "CFBundleIdentifier", plist_new_string(bundle_id));
+    }
     cb_ctx cc = { progress, ctx };
-    e = installation_proxy_install_with_callback(inst, dest, NULL, install_cb, &cc);
+    e = installation_proxy_install_with_callback(inst, dest, opts, install_cb, &cc);
     if (e) { err = errf("iOS refused the install", e); goto done; }
     if (progress) progress(1, "Installed", ctx);
 
@@ -128,6 +156,7 @@ done:
     if (inst) installation_proxy_client_free(inst);
     if (provider) idevice_provider_free(provider);
     if (in) fclose(in);
+    if (opts) plist_free(opts);
     free(buf);
     return err;
 }

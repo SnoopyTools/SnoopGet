@@ -295,11 +295,12 @@ final class AppModel: ObservableObject {
         installStage = "Connecting"
         installResult = nil
         let ip = deviceIP
+        let bid = Self.bundleID(fromFile: url)
         let result: Result<Void, Error> = await run {
             do {
                 // Find a working address first (10.7.0.1 / .2), then install.
                 let good = try Installer.check(ip: ip)
-                try Installer.install(ipa: url, ip: good) { f, stage in
+                try Installer.install(ipa: url, ip: good, bundleID: bid) { f, stage in
                     Task { @MainActor in
                         self.installProgress = f
                         self.installStage = stage

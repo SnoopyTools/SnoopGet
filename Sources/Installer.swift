@@ -52,7 +52,7 @@ enum Installer {
     }
 
     /// Blocking: run off the main thread.
-    static func install(ipa: URL, ip: String, progress: @escaping (Double, String) -> Void) throws {
+    static func install(ipa: URL, ip: String, bundleID: String, progress: @escaping (Double, String) -> Void) throws {
         let box = Unmanaged.passRetained(ProgressBox(progress))
         defer { box.release() }
         let staging = "snoopget-\(UUID().uuidString.prefix(8)).ipa"
@@ -61,7 +61,7 @@ enum Installer {
             let b = Unmanaged<ProgressBox>.fromOpaque(ctx).takeUnretainedValue()
             b.handler(fraction, stage.map { String(cString: $0) } ?? "")
         }
-        if let err = take(sg_install_ipa(ipa.path, pairingURL.path, ip, staging, cb, box.toOpaque())) {
+        if let err = take(sg_install_ipa(ipa.path, pairingURL.path, ip, staging, bundleID, cb, box.toOpaque())) {
             throw NSError(domain: "SnoopGet", code: 3, userInfo: [NSLocalizedDescriptionKey: err])
         }
     }
