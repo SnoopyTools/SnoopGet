@@ -43,7 +43,9 @@ jobs:
         run: |
           APP="build/SnoopGet.xcarchive/Products/Applications/SnoopGet.app"
           echo "App: $APP"
-          echo "Embedded frameworks:"; ls -lh "$APP/Frameworks" || true
+          # ipatool finds Unicorn via dlsym at runtime, so its API must be exported.
+          nm -gU "$APP/SnoopGet" | grep -E " _(uc_version|uc_open|SnoopInit)$"
+          nm -gU "$APP/SnoopGet" | grep -q " _uc_version$" || { echo "Unicorn symbols not exported"; exit 1; }
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qr SnoopGet.ipa Payload
