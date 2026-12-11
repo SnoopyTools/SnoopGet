@@ -60,7 +60,7 @@ git -C "$WORK/idevice" checkout -q FETCH_HEAD
 rustup target add aarch64-apple-ios
 cd "$WORK/idevice/ffi"
 env -u SDKROOT -u CC IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release --target aarch64-apple-ios \
-  --no-default-features --features "ring tcp afc installation_proxy"
+  --no-default-features --features "ring tcp afc installation_proxy heartbeat"
 cp "$WORK/idevice/target/aarch64-apple-ios/release/libidevice_ffi.a" "$OUT/"
 cp "$WORK/idevice/ffi/idevice.h" "$OUT/"
 

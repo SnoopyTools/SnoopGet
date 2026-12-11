@@ -3,6 +3,8 @@
 #include "idevice.h"
 
 #include <arpa/inet.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,14 +46,86 @@ static char *make_provider(const char *pairing_path, const char *device_ip,
     return NULL;
 }
 
-char *sg_check_connection(const char *pairing_path, const char *device_ip) {
+// ---- heartbeat --------------------------------------------------------
+// Over network (VPN) connections lockdownd drops service connections unless
+// the host keeps a heartbeat going - SideStore and StikDebug run one too.
+
+static pthread_mutex_t hb_lock = PTHREAD_MUTEX_INITIALIZER;
+static int hb_running = 0;
+
+static void *hb_main(void *arg) {
+    HeartbeatClientHandle *client = (HeartbeatClientHandle *)arg;
+    uint64_t interval = 15;
+    for (;;) {
+        uint64_t next = 0;
+        IdeviceFfiError *e = heartbeat_get_marco(client, interval, &next);
+        if (e) { idevice_error_free(e); break; }
+        interval = next + 5;
+        e = heartbeat_send_polo(client);
+        if (e) { idevice_error_free(e); break; }
+    }
+    heartbeat_client_free(client);
+    pthread_mutex_lock(&hb_lock);
+    hb_running = 0;
+    pthread_mutex_unlock(&hb_lock);
+    return NULL;
+}
+
+static char *ensure_heartbeat(const char *pairing_path, const char *device_ip) {
+    pthread_mutex_lock(&hb_lock);
+    if (hb_running) { pthread_mutex_unlock(&hb_lock); return NULL; }
+    hb_running = 1;
+    pthread_mutex_unlock(&hb_lock);
+
     IdeviceProviderHandle *provider = NULL;
     char *err = make_provider(pairing_path, device_ip, &provider);
+    HeartbeatClientHandle *client = NULL;
+    if (!err) {
+        IdeviceFfiError *e = heartbeat_connect(provider, &client);
+        if (e) err = errf("Couldn't start heartbeat (is the VPN on?)", e);
+        idevice_provider_free(provider);
+    }
+    if (!err) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, hb_main, client) != 0) {
+            heartbeat_client_free(client);
+            err = errf("Couldn't start heartbeat thread", NULL);
+        } else {
+            pthread_detach(t);
+            usleep(500 * 1000); // let lockdownd register the host
+            return NULL;
+        }
+    }
+    pthread_mutex_lock(&hb_lock);
+    hb_running = 0;
+    pthread_mutex_unlock(&hb_lock);
+    return err;
+}
+
+char *sg_check_connection(const char *pairing_path, const char *device_ip) {
+    IdeviceProviderHandle *provider = NULL;
+    char *err = ensure_heartbeat(pairing_path, device_ip);
+    if (err) return err;
+    err = make_provider(pairing_path, device_ip, &provider);
     if (err) return err;
     InstallationProxyClientHandle *ip = NULL;
     IdeviceFfiError *e = installation_proxy_connect(provider, &ip);
     if (e) err = errf("Can't reach the device (is the VPN on?)", e);
     if (ip) installation_proxy_client_free(ip);
+    if (!err) {
+        // Prove the file service actually answers, not just connects.
+        AfcClientHandle *afc = NULL;
+        e = afc_client_connect(provider, &afc);
+        if (e) err = errf("Installer OK, but file service won't connect", e);
+        else {
+            AfcFileInfo info;
+            memset(&info, 0, sizeof(info));
+            e = afc_get_file_info(afc, "/", &info);
+            if (e) err = errf("Installer OK, but file service dropped the request", e);
+            else afc_file_info_free(&info);
+            afc_client_free(afc);
+        }
+    }
     idevice_provider_free(provider);
     return err;
 }
@@ -80,6 +154,7 @@ char *sg_install_ipa(const char *ipa_path, const char *pairing_path,
     // AFC paths are relative to the Media jail (no leading slash), as idevice does.
     snprintf(dest, sizeof(dest), "PublicStaging/%s", staging_name);
 
+    if ((err = ensure_heartbeat(pairing_path, device_ip))) goto done;
     if ((err = make_provider(pairing_path, device_ip, &provider))) goto done;
 
     if (progress) progress(0, "Connecting", ctx);
