@@ -29,7 +29,11 @@ enum Core {
     static func initialise() -> Reply {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ipatool", isDirectory: true)
-        return c(dir.path) { take(SnoopInit($0)) }
+        let home = NSHomeDirectory()
+        let tmp = NSTemporaryDirectory()
+        setenv("HOME", home, 1)
+        setenv("TMPDIR", tmp, 1)
+        return c(dir.path) { d in c(home) { h in c(tmp) { t in take(SnoopInit(d, h, t)) } } }
     }
 
     static func account() -> Reply { take(SnoopAccount()) }

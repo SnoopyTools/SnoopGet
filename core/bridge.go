@@ -153,13 +153,24 @@ func loadOrCreateMac(dir string) string {
 
 // ---------------------------------------------------------------- init
 
-// SnoopInit prepares the client. dir is a writable folder (Application Support).
+// SnoopInit prepares the client. dir is a writable folder (Application Support),
+// home is the app's sandbox home and tmp its temp folder. Apps launched under a
+// debugger (StikJIT etc.) can start with an empty environment, and ipatool needs
+// $HOME for its cache and $TMPDIR for temp files.
 //
 //export SnoopInit
-func SnoopInit(dir *C.char) (out *C.char) {
+func SnoopInit(dir, home, tmp *C.char) (out *C.char) {
 	defer guard(&out)
 	initMu.Lock()
 	defer initMu.Unlock()
+
+	if h := gostr(home); h != "" {
+		_ = os.Setenv("HOME", h)
+		_ = os.Setenv("XDG_CACHE_HOME", filepath.Join(h, "Library", "Caches"))
+	}
+	if t := gostr(tmp); t != "" {
+		_ = os.Setenv("TMPDIR", t)
+	}
 
 	d := gostr(dir)
 	if d == "" {
