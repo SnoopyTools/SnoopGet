@@ -2,7 +2,8 @@
 # Builds the two static libraries the app links (macOS + Xcode only, used by CI):
 #   build/core/libsnoopcore.a + libsnoopcore.h  - ipatool + core/bridge.go (Go c-archive)
 #   build/core/libunicorn.a                     - CPU emulator ipatool uses for Apple's request signing
-# Mirrors ipatool's own tools/build-ios.sh.
+# Mirrors ipatool's own tools/build-ios.sh, except Unicorn is built for aarch64:
+# ipatool's SAP/anisette engine opens an ARM64 emulator (upstream script builds x86 only).
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -34,7 +35,7 @@ ARCHFLAGS='-arch arm64' cmake -S "$WORK/unicorn-$UNICORN_VERSION" -B "$WORK/unic
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$SDKROOT" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
   -DCMAKE_C_FLAGS='-target arm64-apple-ios16.0' -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF
+  -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=aarch64 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF
 cmake --build "$WORK/unicorn-build" --parallel "$(sysctl -n hw.ncpu)"
 cp "$WORK/unicorn-build/libunicorn.a" "$OUT/"
 
