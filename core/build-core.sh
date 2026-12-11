@@ -50,9 +50,12 @@ CGO_LDFLAGS="-isysroot $SDKROOT -arch arm64 -miphoneos-version-min=16.0" \
   go build -trimpath -buildmode=c-archive -o "$OUT/libsnoopcore.a" ./snoopbridge
 
 echo "== idevice (on-device installer over the loopback VPN)"
-IDEVICE_REF=${IDEVICE_REF:-49e95846aede47a819177fcd51fcfbf92f1087a1}
+# SideStore's idevice fork (what SideStore ships). Upstream from Oct 2026 closes the
+# lockdown session right after starting a service, which kills AFC over the VPN.
+IDEVICE_REF=${IDEVICE_REF:-3e55c8486b2057e40c1f74aaaa1155c82341cf76}
+IDEVICE_REPO=${IDEVICE_REPO:-https://github.com/SideStore/idevice.git}
 git init -q "$WORK/idevice"
-git -C "$WORK/idevice" fetch -q --depth 1 https://github.com/jkcoxson/idevice.git "$IDEVICE_REF"
+git -C "$WORK/idevice" fetch -q --depth 1 "$IDEVICE_REPO" "$IDEVICE_REF"
 git -C "$WORK/idevice" checkout -q FETCH_HEAD
 rustup target add aarch64-apple-ios
 cd "$WORK/idevice/ffi"
