@@ -44,6 +44,7 @@ targets:
         # exported and not stripped/dead-stripped.
         OTHER_LDFLAGS:
           - $(PROJECT_DIR)/build/core/libsnoopcore.a
+          - $(PROJECT_DIR)/build/core/libidevice_ffi.a
           - -Wl,-force_load,$(PROJECT_DIR)/build/core/libunicorn.a
           - -Wl,-export_dynamic
           - -lresolv
@@ -51,6 +52,8 @@ targets:
           - CoreFoundation
           - -framework
           - Security
+          - -framework
+          - SystemConfiguration
         DEAD_CODE_STRIPPING: NO
         STRIP_STYLE: non-global
         ENABLE_BITCODE: NO

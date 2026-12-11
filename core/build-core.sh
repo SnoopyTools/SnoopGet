@@ -1,7 +1,8 @@
 #!/bin/sh
-# Builds the two static libraries the app links (macOS + Xcode only, used by CI):
+# Builds the static libraries the app links (macOS + Xcode only, used by CI):
 #   build/core/libsnoopcore.a + libsnoopcore.h  - ipatool + core/bridge.go (Go c-archive)
 #   build/core/libunicorn.a                     - CPU emulator ipatool uses for Apple's request signing
+#   build/core/libidevice_ffi.a + idevice.h     - idevice, to install IPAs via the device's installation_proxy
 # Mirrors ipatool's own tools/build-ios.sh, except Unicorn is built for aarch64:
 # ipatool's SAP/anisette engine opens an ARM64 emulator (upstream script builds x86 only).
 set -eu
@@ -47,5 +48,17 @@ GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
 CGO_CFLAGS="-isysroot $SDKROOT -arch arm64 -miphoneos-version-min=16.0" \
 CGO_LDFLAGS="-isysroot $SDKROOT -arch arm64 -miphoneos-version-min=16.0" \
   go build -trimpath -buildmode=c-archive -o "$OUT/libsnoopcore.a" ./snoopbridge
+
+echo "== idevice (on-device installer over the loopback VPN)"
+IDEVICE_REF=${IDEVICE_REF:-49e95846aede47a819177fcd51fcfbf92f1087a1}
+git init -q "$WORK/idevice"
+git -C "$WORK/idevice" fetch -q --depth 1 https://github.com/jkcoxson/idevice.git "$IDEVICE_REF"
+git -C "$WORK/idevice" checkout -q FETCH_HEAD
+rustup target add aarch64-apple-ios
+cd "$WORK/idevice/ffi"
+env -u SDKROOT -u CC IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release --target aarch64-apple-ios \
+  --no-default-features --features "ring tcp afc installation_proxy"
+cp "$WORK/idevice/target/aarch64-apple-ios/release/libidevice_ffi.a" "$OUT/"
+cp "$WORK/idevice/ffi/idevice.h" "$OUT/"
 
 ls -lh "$OUT"

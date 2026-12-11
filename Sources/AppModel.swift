@@ -82,6 +82,17 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(ignoreJIT, forKey: "ignoreJIT") }
     }
 
+    // on-device installer
+    @Published var hasPairing = Installer.hasPairingFile
+    @Published var deviceIP = UserDefaults.standard.string(forKey: "deviceIP") ?? "10.7.0.1" {
+        didSet { UserDefaults.standard.set(deviceIP, forKey: "deviceIP") }
+    }
+    @Published var installing: URL?
+    @Published var installProgress = 0.0
+    @Published var installStage = ""
+    @Published var installResult: String?
+    @Published var connectionStatus: String?
+
     private var poller: Timer?
 
     var canUseStore: Bool { jitEnabled || ignoreJIT }
@@ -244,6 +255,66 @@ final class AppModel: ObservableObject {
         }
         let ids = files.map(Self.bundleID(fromFile:))
         Task { await loadMeta(ids) }
+    }
+
+    func importPairing(_ url: URL) {
+        do {
+            try Installer.importPairing(from: url)
+            hasPairing = true
+            connectionStatus = "Pairing file imported."
+        } catch {
+            connectionStatus = error.localizedDescription
+        }
+    }
+
+    func removePairing() {
+        Installer.removePairing()
+        hasPairing = false
+        connectionStatus = nil
+    }
+
+    func testConnection() async {
+        connectionStatus = "Connecting…"
+        let ip = deviceIP
+        let result: Result<String, Error> = await run {
+            do { return .success(try Installer.check(ip: ip)) } catch { return .failure(error) }
+        }
+        switch result {
+        case .success(let ip):
+            deviceIP = ip
+            connectionStatus = "Connected to iOS installer at \(ip) ✓"
+        case .failure(let e):
+            connectionStatus = e.localizedDescription
+        }
+    }
+
+    func install(_ url: URL) async {
+        guard installing == nil else { return }
+        installing = url
+        installProgress = 0
+        installStage = "Connecting"
+        installResult = nil
+        let ip = deviceIP
+        let result: Result<Void, Error> = await run {
+            do {
+                // Find a working address first (10.7.0.1 / .2), then install.
+                let good = try Installer.check(ip: ip)
+                try Installer.install(ipa: url, ip: good) { f, stage in
+                    Task { @MainActor in
+                        self.installProgress = f
+                        self.installStage = stage
+                    }
+                }
+                return .success(())
+            } catch { return .failure(error) }
+        }
+        installing = nil
+        switch result {
+        case .success:
+            installResult = "Installed! Look for it on your Home Screen."
+        case .failure(let e):
+            installResult = e.localizedDescription
+        }
     }
 
     func delete(_ url: URL) {

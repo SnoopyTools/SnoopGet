@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Theme
 
@@ -514,6 +515,7 @@ struct DownloadBar: View {
 
 struct LibraryView: View {
     @EnvironmentObject var model: AppModel
+    @State private var needPairing = false
 
     var body: some View {
         List {
@@ -539,6 +541,19 @@ struct LibraryView: View {
                         Text(bid).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     Spacer()
+                    if model.installing == url {
+                        ProgressView(value: model.installProgress).progressViewStyle(.circular).tint(Theme.accent)
+                    } else {
+                        Button {
+                            if model.hasPairing { Task { await model.install(url) } } else { needPairing = true }
+                        } label: {
+                            Text("INSTALL").font(.caption.bold()).foregroundStyle(.white)
+                                .padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(Theme.gradient, in: Capsule())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(model.installing != nil)
+                    }
                     ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
                         .buttonStyle(.borderless)
                 }
@@ -551,6 +566,12 @@ struct LibraryView: View {
             }
         }
         .navigationTitle("Library")
+        .safeAreaInset(edge: .top) { installBanner }
+        .alert("Set up installing first", isPresented: $needPairing) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Go to Account → Install on this iPhone and import your pairing file (the same one StikDebug/SideStore uses). Keep LocalDevVPN or StikDebug's VPN on while installing.")
+        }
         .refreshable { model.refreshFiles() }
         .onAppear { model.refreshFiles() }
         .safeAreaInset(edge: .bottom) { Color.clear.frame(height: model.download.state == "idle" ? 0 : 80) }
@@ -559,6 +580,30 @@ struct LibraryView: View {
     private func size(_ url: URL) -> String {
         formatBytes(Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
     }
+
+    @ViewBuilder private var installBanner: some View {
+        if model.installing != nil {
+            HStack(spacing: 10) {
+                ProgressView(value: model.installProgress).tint(Theme.accent)
+                Text("\(model.installStage) \(Int(model.installProgress * 100))%")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal)
+        } else if let r = model.installResult {
+            HStack(alignment: .top) {
+                Image(systemName: r.hasPrefix("Installed") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(r.hasPrefix("Installed") ? .green : .orange)
+                Text(r).font(.caption).textSelection(.enabled)
+                Spacer()
+                Button { model.installResult = nil } label: { Image(systemName: "xmark") }.foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal)
+        }
+    }
 }
 
 // MARK: - Account
@@ -566,6 +611,7 @@ struct LibraryView: View {
 struct AccountView: View {
     @EnvironmentObject var model: AppModel
     @State private var confirmSignOut = false
+    @State private var importing = false
 
     private var initials: String {
         let src = model.accountName.isEmpty ? model.accountEmail : model.accountName
@@ -595,6 +641,30 @@ struct AccountView: View {
             }
 
             Section {
+                row("Pairing file", value: model.hasPairing ? "Imported" : "Missing", color: model.hasPairing ? .green : .orange)
+                Button(model.hasPairing ? "Replace pairing file" : "Import pairing file") { importing = true }
+                HStack {
+                    Text("Device address")
+                    TextField("10.7.0.1", text: $model.deviceIP)
+                        .multilineTextAlignment(.trailing).keyboardType(.decimalPad)
+                        .foregroundStyle(.secondary)
+                }
+                Button("Test connection") { Task { await model.testConnection() } }
+                    .disabled(!model.hasPairing)
+                if let s = model.connectionStatus {
+                    Text(s).font(.footnote).foregroundStyle(s.contains("✓") || s.hasPrefix("Pairing") ? .green : .secondary)
+                        .textSelection(.enabled)
+                }
+                if model.hasPairing {
+                    Button("Remove pairing file", role: .destructive) { model.removePairing() }
+                }
+            } header: {
+                Text("Install on this iPhone")
+            } footer: {
+                Text("Installs downloaded IPAs through iOS's own installer, like iMazing does from a PC. Use the same pairing file as StikDebug or SideStore, and keep LocalDevVPN (or StikDebug's VPN) connected. The App Store must be signed in to the Apple ID that downloaded the app.")
+            }
+
+            Section {
                 if model.hasSavedLogin {
                     Button("Forget saved password") { model.forgetSavedLogin() }
                 }
@@ -609,6 +679,9 @@ struct AccountView: View {
             }
         }
         .navigationTitle("Account")
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .xml, .data, .item]) { result in
+            if case .success(let url) = result { model.importPairing(url) }
+        }
         .confirmationDialog("Sign out of \(model.accountEmail)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) { Task { await model.logout() } }
         }
