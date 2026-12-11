@@ -1,20 +1,121 @@
 import SwiftUI
 
+// MARK: - Theme
+
+enum Theme {
+    static let accent = Color(red: 0.42, green: 0.36, blue: 0.98)
+    static let accent2 = Color(red: 0.78, green: 0.33, blue: 0.95)
+    static let gradient = LinearGradient(colors: [accent, accent2], startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
+struct GradientButtonStyle: ButtonStyle {
+    var compact = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(compact ? .subheadline.bold() : .headline)
+            .foregroundStyle(.white)
+            .padding(.horizontal, compact ? 16 : 20)
+            .padding(.vertical, compact ? 7 : 14)
+            .frame(maxWidth: compact ? nil : .infinity)
+            .background(Theme.gradient, in: Capsule())
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+    }
+}
+
+struct Card<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        content
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+struct AppIconView: View {
+    let url: URL?
+    var size: CGFloat = 56
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+        Group {
+            if let url {
+                AsyncImage(url: url) { phase in
+                    if let img = phase.image { img.resizable().scaledToFill() } else { placeholder }
+                }
+            } else {
+                placeholder
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay(shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+    }
+    private var placeholder: some View {
+        ZStack {
+            Theme.gradient.opacity(0.35)
+            Image(systemName: "app.dashed").font(.system(size: size * 0.4)).foregroundStyle(.white.opacity(0.9))
+        }
+    }
+}
+
+func formatBytes(_ n: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+}
+
+// MARK: - Root
+
 struct ContentView: View {
     @StateObject private var model = AppModel()
 
     var body: some View {
-        TabView {
-            NavigationStack { StoreView() }
-                .tabItem { Label("Store", systemImage: "magnifyingglass") }
-            NavigationStack { FilesView() }
-                .tabItem { Label("IPAs", systemImage: "doc.zipper") }
+        Group {
+            if !model.ready {
+                SplashView()
+            } else if !model.signedIn {
+                LoginView()
+            } else {
+                MainTabs()
+            }
         }
+        .tint(Theme.accent)
         .environmentObject(model)
         .task { await model.start() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            let was = model.jitEnabled
             model.jitEnabled = JIT.isEnabled
+            if !was && model.jitEnabled { Task { await model.autoSignIn() } }
         }
+    }
+}
+
+struct SplashView: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "arrow.down.app.fill")
+                .font(.system(size: 64)).foregroundStyle(Theme.gradient)
+            Text("SnoopGet").font(.largeTitle.bold())
+            if let m = model.message { Text(m).foregroundStyle(.red).font(.footnote).padding() }
+            else { ProgressView() }
+        }
+    }
+}
+
+struct MainTabs: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        TabView {
+            NavigationStack { StoreView() }
+                .tabItem { Label("Store", systemImage: "bag.fill") }
+            NavigationStack { LibraryView() }
+                .tabItem { Label("Library", systemImage: "square.stack.3d.up.fill") }
+                .badge(model.files.count)
+            NavigationStack { AccountView() }
+                .tabItem { Label("Account", systemImage: "person.crop.circle.fill") }
+        }
+        .overlay(alignment: .bottom) { DownloadBar().padding(.bottom, 56) }
+        .animation(.easeInOut(duration: 0.25), value: model.download.state)
     }
 }
 
@@ -22,160 +123,209 @@ struct ContentView: View {
 
 struct JITBanner: View {
     @EnvironmentObject var model: AppModel
-
     var body: some View {
         if !model.jitEnabled {
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("JIT is off", systemImage: "bolt.slash.fill")
-                        .font(.headline).foregroundStyle(.orange)
-                    Text("SnoopGet signs Apple's requests the same way ipatool does, which needs JIT. Launch it with JIT from StikJIT, SideStore or LiveContainer (\"Launch with JIT\"), then come back.")
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "bolt.slash.fill").font(.title2).foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("JIT is off").font(.headline)
+                    Text("Open SnoopGet from StikDebug, SideStore or LiveContainer with JIT to sign in and download.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Try anyway (may crash)", isOn: $model.ignoreJIT)
-                        .font(.footnote)
+                    Toggle("Try anyway (may crash)", isOn: $model.ignoreJIT).font(.footnote).tint(.orange)
                 }
             }
+            .padding(14)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 }
 
-// MARK: - Store tab
+// MARK: - Login
+
+struct LoginView: View {
+    @EnvironmentObject var model: AppModel
+    @FocusState private var focus: Field?
+    enum Field { case email, password, code }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 22) {
+                VStack(spacing: 10) {
+                    Image(systemName: "arrow.down.app.fill")
+                        .font(.system(size: 72)).foregroundStyle(Theme.gradient)
+                        .padding(.top, 40)
+                    Text("SnoopGet").font(.largeTitle.bold())
+                    Text("Download the IPAs you own, right on your iPhone.")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+
+                JITBanner()
+
+                if model.autoSigningIn {
+                    Card {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Signing in as \(model.email)…").font(.subheadline)
+                        }
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        field(icon: "envelope.fill") {
+                            TextField("Apple ID email", text: $model.email)
+                                .textContentType(.username).keyboardType(.emailAddress)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .focused($focus, equals: .email)
+                                .submitLabel(.next).onSubmit { focus = .password }
+                        }
+                        field(icon: "lock.fill") {
+                            SecureField("Password", text: $model.password)
+                                .textContentType(.password)
+                                .focused($focus, equals: .password)
+                                .submitLabel(.go).onSubmit { signIn() }
+                        }
+                        if model.needsCode {
+                            field(icon: "number") {
+                                TextField("6-digit code", text: $model.code)
+                                    .keyboardType(.numberPad).textContentType(.oneTimeCode)
+                                    .focused($focus, equals: .code)
+                            }
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                        Toggle("Stay signed in", isOn: $model.rememberMe)
+                            .font(.subheadline).padding(.horizontal, 4)
+                    }
+
+                    Button(action: signIn) {
+                        HStack {
+                            if model.busy { ProgressView().tint(.white) }
+                            Text(model.needsCode ? "Verify" : "Sign In")
+                        }
+                    }
+                    .buttonStyle(GradientButtonStyle())
+                    .disabled(model.email.isEmpty || model.password.isEmpty || model.busy || !model.canUseStore)
+                    .opacity(model.email.isEmpty || model.password.isEmpty || !model.canUseStore ? 0.5 : 1)
+                }
+
+                if let m = model.message {
+                    Text(m).font(.footnote).foregroundStyle(model.needsCode ? Color.secondary : .red)
+                        .multilineTextAlignment(.center).textSelection(.enabled)
+                }
+
+                Text("Your Apple ID is sent only to Apple. With \"Stay signed in\" it's kept on this device so SnoopGet can sign you back in automatically.")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .padding(.top, 8)
+            }
+            .padding(.horizontal, 24)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.needsCode)
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .onChange(of: model.needsCode) { if $0 { focus = .code } }
+    }
+
+    private func signIn() { Task { await model.login() } }
+
+    private func field<C: View>(icon: String, @ViewBuilder _ c: () -> C) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).foregroundStyle(Theme.accent).frame(width: 22)
+            c()
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+// MARK: - Store
 
 struct StoreView: View {
     @EnvironmentObject var model: AppModel
-    @State private var manualBundle = ""
     @State private var selected: StoreApp?
 
     var body: some View {
-        Form {
-            JITBanner()
+        ScrollView {
+            LazyVStack(spacing: 12) {
+                JITBanner()
 
-            if !model.ready {
-                Section { ProgressView("Starting…") }
-            } else if !model.signedIn {
-                loginSection
-            } else {
-                DownloadCard()
-                Section("Search the App Store") {
-                    HStack {
-                        TextField("App name", text: $model.query)
-                            .submitLabel(.search)
-                            .onSubmit { Task { await model.search() } }
-                        Button("Go") { Task { await model.search() } }
-                            .disabled(model.query.isEmpty || model.busy || !model.canUseStore)
-                    }
-                    HStack {
-                        TextField("…or a bundle ID", text: $manualBundle)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Open") { selected = StoreApp(bundleID: manualBundle.trimmingCharacters(in: .whitespaces)) }
-                            .disabled(manualBundle.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
+                if model.results.isEmpty && !model.busy {
+                    emptyState
                 }
-                if !model.results.isEmpty {
-                    Section("Results") {
-                        ForEach(model.results) { app in
-                            Button { selected = app } label: { AppRow(app: app) }
-                                .foregroundStyle(.primary)
-                        }
-                    }
+
+                if model.busy && model.results.isEmpty {
+                    ProgressView().padding(.top, 60)
+                }
+
+                ForEach(model.results) { app in
+                    Button { selected = app } label: { ResultRow(app: app, meta: model.meta[app.bundleID]) }
+                        .buttonStyle(.plain)
+                }
+
+                if let m = model.message {
+                    Text(m).font(.footnote).foregroundStyle(.red).textSelection(.enabled).padding()
                 }
             }
-
-            if let msg = model.message {
-                Section { Text(msg).foregroundStyle(.red).font(.footnote).textSelection(.enabled) }
-            }
+            .padding(.horizontal)
+            .padding(.bottom, 90)
         }
-        .navigationTitle("SnoopGet")
-        .toolbar {
-            if model.signedIn {
-                Menu {
-                    Text(model.accountName.isEmpty ? model.accountEmail : "\(model.accountName)\n\(model.accountEmail)")
-                    Button("Sign out", role: .destructive) { Task { await model.logout() } }
-                } label: { Image(systemName: "person.crop.circle") }
-            }
-        }
-        .overlay {
-            if model.busy {
-                ProgressView().padding(24)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
-            }
-        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("Store")
+        .toolbar { if model.busy { ProgressView() } }
+        .searchable(text: $model.query, prompt: "Apps, or a bundle ID")
+        .onSubmit(of: .search) { submit() }
         .sheet(item: $selected) { app in
-            NavigationStack { AppDetailView(app: app) }.environmentObject(model)
+            NavigationStack { AppDetailView(app: app) }
+                .environmentObject(model)
+                .presentationDragIndicator(.visible)
         }
     }
 
-    private var loginSection: some View {
-        Section {
-            TextField("Apple ID email", text: $model.email)
-                .textContentType(.username).keyboardType(.emailAddress)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-            SecureField("Password", text: $model.password)
-                .textContentType(.password)
-            if model.needsCode {
-                TextField("2FA code", text: $model.code)
-                    .keyboardType(.numberPad).textContentType(.oneTimeCode)
-            }
-            Button(model.needsCode ? "Verify code" : "Sign in") { Task { await model.login() } }
-                .disabled(model.email.isEmpty || model.password.isEmpty || model.busy || !model.canUseStore)
-        } header: {
-            Text("Apple ID")
-        } footer: {
-            Text("Sent only to Apple. Saved in this app's sandbox so ipatool can refresh your session. First sign-in downloads ~80 MB of Apple signing files once.")
+    private var looksLikeBundleID: Bool {
+        let q = model.query.trimmingCharacters(in: .whitespaces)
+        return q.split(separator: ".").count >= 3 && !q.contains(" ")
+    }
+
+    private func submit() {
+        let q = model.query.trimmingCharacters(in: .whitespaces)
+        if looksLikeBundleID { selected = StoreApp(bundleID: q) } else { Task { await model.search() } }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "magnifyingglass.circle.fill")
+                .font(.system(size: 64)).foregroundStyle(Theme.gradient)
+            Text("Find an app").font(.title2.bold())
+            Text("Search by name, or type a bundle ID like com.example.app to go straight to it.")
+                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
+        .padding(.top, 70).padding(.horizontal, 30)
     }
 }
 
-struct AppRow: View {
+struct ResultRow: View {
     let app: StoreApp
+    let meta: AppMeta?
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(app.name).font(.body)
-            Text("\(app.bundleID)\(app.version.isEmpty ? "" : " · \(app.version)")\(app.price > 0 ? String(format: " · %.2f", app.price) : "")")
+        HStack(spacing: 14) {
+            AppIconView(url: meta?.artwork, size: 60)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name).font(.headline).lineLimit(1)
+                Text(meta?.seller ?? app.bundleID).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 8) {
+                    if let r = meta?.rating, r > 0 {
+                        Label(String(format: "%.1f", r), systemImage: "star.fill").foregroundStyle(.orange)
+                    }
+                    if !app.version.isEmpty { Text("v\(app.version)") }
+                    if let s = meta?.sizeBytes { Text(formatBytes(s)) }
+                }
                 .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-}
-
-// MARK: - Download progress
-
-struct DownloadCard: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        let d = model.download
-        if d.state != "idle" {
-            Section("Download") {
-                Text(d.name.isEmpty ? d.bundleID : d.name).font(.headline)
-                switch d.state {
-                case "preparing":
-                    ProgressView("Asking Apple…")
-                case "downloading":
-                    ProgressView(value: d.fraction)
-                    Text(d.total > 1 ? "\(bytes(d.bytes)) of \(bytes(d.total))" : "Starting…")
-                        .font(.caption).foregroundStyle(.secondary)
-                case "finishing":
-                    ProgressView("Adding licence…")
-                case "done":
-                    Label("Saved to IPAs", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    if !d.path.isEmpty { ShareLink("Share IPA", item: URL(fileURLWithPath: d.path)) }
-                case "cancelled":
-                    Text("Cancelled").foregroundStyle(.secondary)
-                default:
-                    Text(d.error).foregroundStyle(.red).font(.footnote).textSelection(.enabled)
-                }
-                if d.isActive {
-                    Button("Cancel", role: .destructive) { model.cancelDownload() }
-                } else {
-                    Button("Dismiss") { model.clearDownload() }
-                }
             }
+            Spacer(minLength: 4)
+            Text(app.price > 0 ? (meta?.priceText ?? "Paid") : "GET")
+                .font(.subheadline.bold())
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(Theme.accent.opacity(0.12), in: Capsule())
         }
-    }
-
-    private func bytes(_ n: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
@@ -191,91 +341,280 @@ struct AppDetailView: View {
     @State private var loadingVersions = false
     @State private var versionError: String?
 
+    private var meta: AppMeta? { model.meta[app.bundleID] }
+    private var name: String { app.name == app.bundleID ? (meta?.name ?? app.name) : app.name }
+
     var body: some View {
-        Form {
-            Section {
-                LabeledContent("Name", value: app.name)
-                LabeledContent("Bundle ID", value: app.bundleID)
-                if !app.version.isEmpty { LabeledContent("Version", value: app.version) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .top, spacing: 16) {
+                    AppIconView(url: meta?.artwork, size: 108)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(name).font(.title2.bold()).lineLimit(3)
+                        if let s = meta?.seller { Text(s).foregroundStyle(.secondary) }
+                        Spacer(minLength: 4)
+                        Button { download("") } label: {
+                            Label("Download", systemImage: "arrow.down")
+                        }
+                        .buttonStyle(GradientButtonStyle(compact: true))
+                        .disabled(model.download.isActive || !model.canUseStore)
+                        .opacity(model.download.isActive || !model.canUseStore ? 0.5 : 1)
+                    }
+                }
+
+                stats
+
                 if app.price > 0 {
-                    Text("Paid app — only works if it's already in your purchase history.")
+                    Label("Paid app – downloads only if it's in your purchase history.", systemImage: "info.circle")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-            }
-            Section {
-                Button {
-                    Task { await model.startDownload(app); dismiss() }
-                } label: { Label("Download latest", systemImage: "arrow.down.circle.fill") }
-                .disabled(model.download.isActive || !model.canUseStore)
-            }
-            Section {
-                if versions.isEmpty {
-                    Button(loadingVersions ? "Loading versions…" : "Show older versions") {
-                        Task {
-                            loadingVersions = true
-                            let r = await model.versions(for: app)
-                            versions = r.ids.reversed(); latest = r.latest; versionError = r.error
-                            loadingVersions = false
-                        }
-                    }
-                    .disabled(loadingVersions || !model.canUseStore)
-                } else {
-                    ForEach(versions, id: \.self) { v in
-                        Button {
-                            Task { await model.startDownload(app, versionID: v); dismiss() }
-                        } label: {
-                            HStack {
-                                Text(v).monospacedDigit()
-                                if v == latest { Spacer(); Text("latest").font(.caption).foregroundStyle(.secondary) }
-                            }
-                        }
-                        .disabled(model.download.isActive)
+
+                Card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Bundle ID").font(.caption).foregroundStyle(.secondary)
+                        Text(app.bundleID).font(.callout.monospaced()).textSelection(.enabled)
                     }
                 }
-                if let e = versionError { Text(e).foregroundStyle(.red).font(.footnote) }
-            } header: {
-                Text("Versions")
-            } footer: {
-                Text("These are Apple's version IDs (newest first). The real version number is inside each IPA.")
+
+                versionsCard
+            }
+            .padding()
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("Done") { dismiss() } }
+        .task { await model.loadMeta([app.bundleID]) }
+    }
+
+    private var stats: some View {
+        HStack(spacing: 0) {
+            stat(top: meta?.rating.map { String(format: "%.1f ★", $0) } ?? "–",
+                 bottom: meta?.ratingCount.map { "\($0.formatted()) ratings" } ?? "Rating")
+            Divider().frame(height: 34)
+            stat(top: (meta?.version ?? app.version).isEmpty ? "–" : (meta?.version ?? app.version), bottom: "Version")
+            Divider().frame(height: 34)
+            stat(top: meta?.sizeBytes.map(formatBytes) ?? "–", bottom: "Size")
+            Divider().frame(height: 34)
+            stat(top: meta?.genre ?? "–", bottom: "Category")
+        }
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func stat(top: String, bottom: String) -> some View {
+        VStack(spacing: 2) {
+            Text(top).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.7)
+            Text(bottom).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var versionsCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Older versions").font(.headline)
+                    Spacer()
+                    if loadingVersions { ProgressView() }
+                }
+                if versions.isEmpty {
+                    Button("Load version list") { loadVersions() }
+                        .disabled(loadingVersions || !model.canUseStore)
+                    Text("Shows Apple's version IDs, newest first. The real version number is inside each IPA.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(versions, id: \.self) { v in
+                        HStack {
+                            Text(v).font(.callout.monospacedDigit())
+                            if v == latest {
+                                Text("LATEST").font(.caption2.bold()).foregroundStyle(.white)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Theme.gradient, in: Capsule())
+                            }
+                            Spacer()
+                            Button { download(v) } label: { Image(systemName: "arrow.down.circle.fill").font(.title2) }
+                                .disabled(model.download.isActive)
+                        }
+                        if v != versions.last { Divider() }
+                    }
+                }
+                if let e = versionError { Text(e).font(.footnote).foregroundStyle(.red) }
             }
         }
-        .navigationTitle(app.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button("Close") { dismiss() } }
+    }
+
+    private func loadVersions() {
+        Task {
+            loadingVersions = true
+            let r = await model.versions(for: app)
+            versions = r.ids.reversed(); latest = r.latest; versionError = r.error
+            loadingVersions = false
+        }
+    }
+
+    private func download(_ v: String) {
+        var a = app
+        a.name = name
+        Task { await model.startDownload(a, versionID: v); dismiss() }
     }
 }
 
-// MARK: - Files tab
+// MARK: - Download bar
 
-struct FilesView: View {
+struct DownloadBar: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let d = model.download
+        if d.state != "idle" {
+            HStack(spacing: 12) {
+                AppIconView(url: model.meta[d.bundleID]?.artwork, size: 44)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(d.name.isEmpty ? d.bundleID : d.name).font(.subheadline.bold()).lineLimit(1)
+                    switch d.state {
+                    case "downloading":
+                        ProgressView(value: d.fraction).tint(Theme.accent)
+                        Text(d.total > 1 ? "\(formatBytes(d.bytes)) of \(formatBytes(d.total))" : "Starting…")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    case "preparing":
+                        Text("Asking Apple…").font(.caption).foregroundStyle(.secondary)
+                    case "finishing":
+                        Text("Adding licence…").font(.caption).foregroundStyle(.secondary)
+                    case "done":
+                        Text("Saved to Library").font(.caption).foregroundStyle(.green)
+                    case "cancelled":
+                        Text("Cancelled").font(.caption).foregroundStyle(.secondary)
+                    default:
+                        Text(d.error).font(.caption).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
+                    }
+                }
+                Spacer(minLength: 0)
+                if d.isActive {
+                    Button { model.cancelDownload() } label: { Image(systemName: "xmark.circle.fill").font(.title2) }
+                        .foregroundStyle(.secondary)
+                } else {
+                    if d.state == "done", !d.path.isEmpty {
+                        ShareLink(item: URL(fileURLWithPath: d.path)) { Image(systemName: "square.and.arrow.up").font(.title3) }
+                    }
+                    Button { withAnimation { model.clearDownload() } } label: { Image(systemName: "xmark").font(.headline) }
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+            .padding(.horizontal, 12)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .task { await model.loadMeta([d.bundleID]) }
+        }
+    }
+}
+
+// MARK: - Library
+
+struct LibraryView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         List {
             if model.files.isEmpty {
-                Text("No IPAs yet. They're also in Files → On My iPhone → SnoopGet → IPAs.")
-                    .foregroundStyle(.secondary)
+                VStack(spacing: 10) {
+                    Image(systemName: "shippingbox.fill").font(.system(size: 54)).foregroundStyle(Theme.gradient)
+                    Text("No IPAs yet").font(.title3.bold())
+                    Text("Downloads appear here and in Files → On My iPhone → SnoopGet → IPAs.")
+                        .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 40)
+                .listRowBackground(Color.clear)
             }
             ForEach(model.files, id: \.self) { url in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(url.lastPathComponent).font(.callout).lineLimit(2)
-                        Text(size(url)).font(.caption).foregroundStyle(.secondary)
+                let bid = AppModel.bundleID(fromFile: url)
+                let m = model.meta[bid]
+                HStack(spacing: 12) {
+                    AppIconView(url: m?.artwork, size: 50)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(m?.name ?? bid).font(.headline).lineLimit(1)
+                        Text("\(AppModel.version(fromFile: url)) · \(size(url))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(bid).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     Spacer()
                     ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
                         .buttonStyle(.borderless)
                 }
+                .padding(.vertical, 4)
                 .swipeActions { Button("Delete", role: .destructive) { model.delete(url) } }
+                .contextMenu {
+                    ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
+                    Button(role: .destructive) { model.delete(url) } label: { Label("Delete", systemImage: "trash") }
+                }
             }
         }
-        .navigationTitle("IPAs")
+        .navigationTitle("Library")
         .refreshable { model.refreshFiles() }
         .onAppear { model.refreshFiles() }
+        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: model.download.state == "idle" ? 0 : 80) }
     }
 
     private func size(_ url: URL) -> String {
-        let n = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        return ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+        formatBytes(Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))
+    }
+}
+
+// MARK: - Account
+
+struct AccountView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var confirmSignOut = false
+
+    private var initials: String {
+        let src = model.accountName.isEmpty ? model.accountEmail : model.accountName
+        return src.split(separator: " ").prefix(2).compactMap { $0.first.map(String.init) }.joined().uppercased()
+    }
+
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 14) {
+                    Text(initials.isEmpty ? "?" : initials)
+                        .font(.title2.bold()).foregroundStyle(.white)
+                        .frame(width: 60, height: 60)
+                        .background(Theme.gradient, in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.accountName.isEmpty ? "Apple ID" : model.accountName).font(.headline)
+                        Text(model.accountEmail).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+
+            Section("Status") {
+                row("JIT", value: model.jitEnabled ? "On" : "Off", color: model.jitEnabled ? .green : .orange)
+                row("Stay signed in", value: model.hasSavedLogin ? "Saved" : "Off", color: model.hasSavedLogin ? .green : .secondary)
+                row("Downloads", value: "\(model.files.count)", color: .secondary)
+            }
+
+            Section {
+                if model.hasSavedLogin {
+                    Button("Forget saved password") { model.forgetSavedLogin() }
+                }
+                Button("Sign Out", role: .destructive) { confirmSignOut = true }
+            } footer: {
+                Text("Signing out also removes the saved password from this device.")
+            }
+
+            Section("About") {
+                row("Engine", value: "ipatool", color: .secondary)
+                row("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "", color: .secondary)
+            }
+        }
+        .navigationTitle("Account")
+        .confirmationDialog("Sign out of \(model.accountEmail)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            Button("Sign Out", role: .destructive) { Task { await model.logout() } }
+        }
+    }
+
+    private func row(_ title: String, value: String, color: Color) -> some View {
+        HStack { Text(title); Spacer(); Text(value).foregroundStyle(color) }
     }
 }

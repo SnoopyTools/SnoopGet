@@ -4,7 +4,7 @@ import SwiftUI
 struct StoreApp: Identifiable, Hashable {
     let id: Int64
     let bundleID: String
-    let name: String
+    var name: String
     let version: String
     let price: Double
 
@@ -61,6 +61,13 @@ final class AppModel: ObservableObject {
     @Published var password = ""
     @Published var code = ""
     @Published var needsCode = false
+    @Published var rememberMe = true
+    @Published var hasSavedLogin = CredentialStore.load() != nil
+    @Published var autoSigningIn = false
+
+    // App Store metadata for icons etc, keyed by bundle ID
+    @Published var meta: [String: AppMeta] = [:]
+    @Published var accountStoreFront = ""
 
     // search
     @Published var query = ""
@@ -90,6 +97,18 @@ final class AppModel: ObservableObject {
         ready = true
         await refreshAccount()
         refreshFiles()
+        if let saved = CredentialStore.load(), email.isEmpty { email = saved.email }
+        await autoSignIn()
+    }
+
+    /// Signs back in with the saved Apple ID when ipatool's session is gone.
+    func autoSignIn() async {
+        guard !signedIn, canUseStore, let saved = CredentialStore.load() else { return }
+        autoSigningIn = true
+        email = saved.email
+        password = saved.password
+        await login()
+        autoSigningIn = false
     }
 
     func refreshAccount() async {
@@ -98,6 +117,7 @@ final class AppModel: ObservableObject {
         let acc = r["account"] as? [String: Any]
         accountName = acc?["name"] as? String ?? ""
         accountEmail = acc?["email"] as? String ?? ""
+        accountStoreFront = acc?["storeFront"] as? String ?? ""
     }
 
     func login() async {
@@ -107,6 +127,10 @@ final class AppModel: ObservableObject {
         let r = await run { Core.login(email: e, password: p, code: c) }
         busy = false
         if r.ok {
+            if rememberMe {
+                CredentialStore.save(.init(email: e, password: p))
+                hasSavedLogin = true
+            }
             password = ""; code = ""; needsCode = false
             await refreshAccount()
         } else if (r["needsCode"] as? Bool) == true {
@@ -120,6 +144,9 @@ final class AppModel: ObservableObject {
     func logout() async {
         busy = true
         _ = await run { Core.logout() }
+        CredentialStore.clear()
+        hasSavedLogin = false
+        password = ""
         busy = false
         results = []
         await refreshAccount()
@@ -134,6 +161,7 @@ final class AppModel: ObservableObject {
         if r.ok {
             results = ((r["apps"] as? [[String: Any]]) ?? []).compactMap(StoreApp.init)
             if results.isEmpty { message = "No results." }
+            await loadMeta(results.map(\.bundleID))
         } else {
             message = r.error
         }
@@ -154,6 +182,7 @@ final class AppModel: ObservableObject {
         download = DownloadStatus()
         download.state = "preparing"
         download.name = app.name
+        download.bundleID = app.bundleID
         startPolling()
     }
 
@@ -182,6 +211,29 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func loadMeta(_ bundleIDs: [String]) async {
+        let found = await MetaCache.shared.fetch(bundleIDs: bundleIDs)
+        meta.merge(found) { _, new in new }
+    }
+
+    func forgetSavedLogin() {
+        CredentialStore.clear()
+        hasSavedLogin = false
+    }
+
+    /// "com.foo.bar_1.2.3.ipa" -> "com.foo.bar"
+    static func bundleID(fromFile url: URL) -> String {
+        let base = url.deletingPathExtension().lastPathComponent
+        guard let i = base.lastIndex(of: "_") else { return base }
+        return String(base[..<i])
+    }
+
+    static func version(fromFile url: URL) -> String {
+        let base = url.deletingPathExtension().lastPathComponent
+        guard let i = base.lastIndex(of: "_") else { return "" }
+        return String(base[base.index(after: i)...])
+    }
+
     func refreshFiles() {
         let fm = FileManager.default
         let urls = (try? fm.contentsOfDirectory(at: Core.ipaFolder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
@@ -190,6 +242,8 @@ final class AppModel: ObservableObject {
             let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return a > b
         }
+        let ids = files.map(Self.bundleID(fromFile:))
+        Task { await loadMeta(ids) }
     }
 
     func delete(_ url: URL) {
