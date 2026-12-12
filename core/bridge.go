@@ -405,7 +405,9 @@ func SnoopDownload(bundleID, versionID, outDir *C.char) (out *C.char) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	bar := progressbar.NewOptions64(1, progressbar.OptionSetWriter(nopWriter{}), progressbar.OptionSetVisibility(false))
+	// Not OptionSetVisibility(false): an invisible bar ignores Add/Set, so the byte
+	// count would stay at 0. Rendering goes to a no-op writer instead.
+	bar := progressbar.NewOptions64(1, progressbar.OptionSetWriter(nopWriter{}), progressbar.OptionThrottle(250*time.Millisecond))
 
 	dlMu.Lock()
 	dlState = downloadState{State: "preparing", BundleID: bid}
