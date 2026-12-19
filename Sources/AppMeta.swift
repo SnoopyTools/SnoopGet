@@ -12,6 +12,7 @@ struct AppMeta: Codable, Hashable {
     var priceText: String?
     var version: String?
     var name: String?
+    var trackID: Int64?
 }
 
 actor MetaCache {
@@ -66,7 +67,8 @@ actor MetaCache {
                 ratingCount: (r["userRatingCount"] as? NSNumber)?.intValue,
                 priceText: r["formattedPrice"] as? String,
                 version: r["version"] as? String,
-                name: r["trackName"] as? String
+                name: r["trackName"] as? String,
+                trackID: (r["trackId"] as? NSNumber)?.int64Value
             )
         }
     }

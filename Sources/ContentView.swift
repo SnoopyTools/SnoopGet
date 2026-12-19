@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 // MARK: - Theme
@@ -344,6 +345,9 @@ struct AppDetailView: View {
 
     private var meta: AppMeta? { model.meta[app.bundleID] }
     private var name: String { app.name == app.bundleID ? (meta?.name ?? app.name) : app.name }
+    /// Apple's numeric App Store ID (trackId / adamId). Search results carry it;
+    /// a bundle-ID jump gets it from the iTunes lookup instead.
+    private var storeID: Int64? { app.id != 0 ? app.id : meta?.trackID }
 
     var body: some View {
         ScrollView {
@@ -371,9 +375,13 @@ struct AppDetailView: View {
                 }
 
                 Card {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Bundle ID").font(.caption).foregroundStyle(.secondary)
-                        Text(app.bundleID).font(.callout.monospaced()).textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 12) {
+                        CopyableIDRow(label: "App Store ID", value: storeID.map(String.init) ?? "",
+                                      placeholder: "–")
+                        Divider()
+                        CopyableIDRow(label: "Version", value: meta?.version ?? app.version, placeholder: "–")
+                        Divider()
+                        CopyableIDRow(label: "Bundle ID", value: app.bundleID, placeholder: "–")
                     }
                 }
 
@@ -427,6 +435,8 @@ struct AppDetailView: View {
                     ForEach(versions, id: \.self) { v in
                         HStack {
                             Text(v).font(.callout.monospacedDigit())
+                                .textSelection(.enabled)
+                                .contextMenu { Button { copyToClipboard(v) } label: { Label("Copy version ID", systemImage: "doc.on.doc") } }
                             if v == latest {
                                 Text("LATEST").font(.caption2.bold()).foregroundStyle(.white)
                                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -689,5 +699,47 @@ struct AccountView: View {
 
     private func row(_ title: String, value: String, color: Color) -> some View {
         HStack { Text(title); Spacer(); Text(value).foregroundStyle(color) }
+    }
+}
+
+
+// MARK: - Copyable IDs
+
+func copyToClipboard(_ text: String) {
+    UIPasteboard.general.string = text
+    UINotificationFeedbackGenerator().notificationOccurred(.success)
+}
+
+struct CopyableIDRow: View {
+    let label: String
+    let value: String
+    let placeholder: String
+    @State private var copied = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Text(value.isEmpty ? placeholder : value)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(value.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 8)
+            if !value.isEmpty {
+                Button {
+                    copyToClipboard(value)
+                    copied = true
+                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+                } label: {
+                    Image(systemName: copied ? "checkmark.circle.fill" : "doc.on.doc")
+                        .font(.body)
+                        .foregroundStyle(copied ? .green : Theme.accent)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy \(label)")
+            }
+        }
     }
 }
