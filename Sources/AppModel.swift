@@ -184,6 +184,34 @@ final class AppModel: ObservableObject {
         return ((r["versions"] as? [String]) ?? [], r["latest"] as? String ?? "", nil)
     }
 
+    /// Real version number + release date for a version ID, cached on disk (they never change).
+    struct VersionInfo: Codable, Hashable { let version: String; let date: Date? }
+    enum VersionInfoResult { case info(VersionInfo), needsLicense(String), failed(String) }
+
+    @Published var versionInfo: [String: VersionInfo] = {
+        guard let d = UserDefaults.standard.data(forKey: "versionInfoCache"),
+              let m = try? JSONDecoder().decode([String: VersionInfo].self, from: d) else { return [:] }
+        return m
+    }()
+
+    static func versionKey(_ bundleID: String, _ versionID: String) -> String { bundleID + "#" + versionID }
+
+    func fetchVersionInfo(bundleID: String, versionID: String) async -> VersionInfoResult {
+        let key = Self.versionKey(bundleID, versionID)
+        if let hit = versionInfo[key] { return .info(hit) }
+        let r = await run { Core.versionInfo(bundleID: bundleID, versionID: versionID) }
+        guard r.ok else {
+            if (r["needsLicense"] as? Bool) == true { return .needsLicense(r.error ?? "Download the app once first.") }
+            return .failed(r.error ?? "Lookup failed")
+        }
+        let dateText = r["date"] as? String ?? ""
+        let info = VersionInfo(version: r["version"] as? String ?? "",
+                               date: dateText.isEmpty ? nil : ISO8601DateFormatter().date(from: dateText))
+        versionInfo[key] = info
+        if let d = try? JSONEncoder().encode(versionInfo) { UserDefaults.standard.set(d, forKey: "versionInfoCache") }
+        return .info(info)
+    }
+
     func startDownload(_ app: StoreApp, versionID: String = "") async {
         guard canUseStore else { message = "Enable JIT first (see the banner)."; return }
         message = nil

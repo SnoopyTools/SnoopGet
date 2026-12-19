@@ -52,6 +52,10 @@ enum Core {
         c(bundleID) { take(SnoopVersions($0)) }
     }
 
+    static func versionInfo(bundleID: String, versionID: String) -> Reply {
+        c(bundleID) { b in c(versionID) { v in take(SnoopVersionInfo(b, v)) } }
+    }
+
     static func download(bundleID: String, versionID: String, to dir: URL) -> Reply {
         c(bundleID) { b in c(versionID) { v in c(dir.path) { d in take(SnoopDownload(b, v, d)) } } }
     }

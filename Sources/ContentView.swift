@@ -342,6 +342,8 @@ struct AppDetailView: View {
     @State private var latest = ""
     @State private var loadingVersions = false
     @State private var versionError: String?
+    @State private var infoNote: String?
+    @State private var infoLoading: String?
 
     private var meta: AppMeta? { model.meta[app.bundleID] }
     private var name: String { app.name == app.bundleID ? (meta?.name ?? app.name) : app.name }
@@ -393,6 +395,7 @@ struct AppDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("Done") { dismiss() } }
         .task { await model.loadMeta([app.bundleID]) }
+        .task(id: versions) { if !versions.isEmpty { await loadVersionDetails() } }
     }
 
     private var stats: some View {
@@ -429,14 +432,20 @@ struct AppDetailView: View {
                 if versions.isEmpty {
                     Button("Load version list") { loadVersions() }
                         .disabled(loadingVersions || !model.canUseStore)
-                    Text("Shows Apple's version IDs, newest first. The real version number is inside each IPA.")
+                    Text("Shows Apple's version IDs newest first, with each one's version number and release date.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
+                    if let infoNote {
+                        Label(infoNote, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                    }
                     ForEach(versions, id: \.self) { v in
                         HStack {
-                            Text(v).font(.callout.monospacedDigit())
-                                .textSelection(.enabled)
-                                .contextMenu { Button { copyToClipboard(v) } label: { Label("Copy version ID", systemImage: "doc.on.doc") } }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(v).font(.callout.monospacedDigit())
+                                    .textSelection(.enabled)
+                                    .contextMenu { Button { copyToClipboard(v) } label: { Label("Copy version ID", systemImage: "doc.on.doc") } }
+                                versionDetail(v)
+                            }
                             if v == latest {
                                 Text("LATEST").font(.caption2.bold()).foregroundStyle(.white)
                                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -454,12 +463,47 @@ struct AppDetailView: View {
         }
     }
 
+    @ViewBuilder
+    private func versionDetail(_ v: String) -> some View {
+        if let info = model.versionInfo[AppModel.versionKey(app.bundleID, v)] {
+            Text([info.version.isEmpty ? nil : "v" + info.version,
+                  info.date?.formatted(date: .abbreviated, time: .omitted)]
+                    .compactMap { $0 }.joined(separator: " · "))
+                .font(.caption).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        } else if infoLoading == v {
+            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Looking up…") }
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
     private func loadVersions() {
         Task {
             loadingVersions = true
             let r = await model.versions(for: app)
             versions = r.ids.reversed(); latest = r.latest; versionError = r.error
             loadingVersions = false
+        }
+    }
+
+    /// Fills in version numbers one at a time, newest first. Stops when the view
+    /// goes away (the .task is cancelled) or Apple says the app isn't owned yet.
+    private func loadVersionDetails() async {
+        infoNote = nil
+        var failures = 0
+        for v in versions {
+            if Task.isCancelled { break }
+            if model.versionInfo[AppModel.versionKey(app.bundleID, v)] != nil { continue }
+            infoLoading = v
+            let result = await model.fetchVersionInfo(bundleID: app.bundleID, versionID: v)
+            infoLoading = nil
+            switch result {
+            case .info: failures = 0
+            case .needsLicense(let msg): infoNote = msg; return
+            case .failed(let msg):
+                failures += 1
+                if failures >= 3 { infoNote = "Couldn't get version numbers: \(msg)"; return }
+            }
         }
     }
 

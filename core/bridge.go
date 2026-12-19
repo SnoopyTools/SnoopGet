@@ -369,6 +369,74 @@ func SnoopVersions(bundleID *C.char) (out *C.char) {
 	return reply(map[string]interface{}{"ok": true, "versions": res.ExternalVersionIdentifiers, "latest": res.LatestExternalVersionID})
 }
 
+// lookupCache keeps the last looked-up app so walking a version list doesn't
+// repeat the lookup for every row. Guarded by opMu.
+var lookupCache struct {
+	bundleID string
+	app      appstore.App
+}
+
+// SnoopVersionInfo returns the real version number (CFBundleShortVersionString)
+// and release date for one external version ID. ipatool reads them from the
+// IPA's Info.plist with a few small range requests, so no full download.
+// Needs the app in your purchase history ("needsLicense" if not).
+//
+//export SnoopVersionInfo
+func SnoopVersionInfo(bundleID, versionID *C.char) (out *C.char) {
+	defer guard(&out)
+	if err := ready(); err != nil {
+		return fail(err)
+	}
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	bid := strings.TrimSpace(gostr(bundleID))
+	ver := strings.TrimSpace(gostr(versionID))
+	if bid == "" || ver == "" {
+		return fail(errors.New("bundle ID and version ID are required"))
+	}
+	acc, err := currentAccount()
+	if err != nil {
+		return fail(err)
+	}
+
+	app := lookupCache.app
+	if lookupCache.bundleID != bid {
+		app, err = lookup(acc, bid)
+		if errors.Is(err, appstore.ErrPasswordTokenExpired) {
+			if acc, err = relogin(acc); err == nil {
+				app, err = lookup(acc, bid)
+			}
+		}
+		if err != nil {
+			return fail(err)
+		}
+		lookupCache.bundleID, lookupCache.app = bid, app
+	}
+
+	in := func() appstore.GetVersionMetadataInput {
+		return appstore.GetVersionMetadataInput{Context: context.Background(), Account: acc, App: app, VersionID: ver}
+	}
+	res, err := store.GetVersionMetadata(in())
+	if errors.Is(err, appstore.ErrPasswordTokenExpired) {
+		if acc, err = relogin(acc); err == nil {
+			res, err = store.GetVersionMetadata(in())
+		}
+	}
+	if errors.Is(err, appstore.ErrLicenseRequired) {
+		return reply(map[string]interface{}{"ok": false, "needsLicense": true,
+			"error": "Download the app once first, then version numbers can be looked up."})
+	}
+	if err != nil {
+		return fail(err)
+	}
+	date := ""
+	if !res.ReleaseDate.IsZero() {
+		date = res.ReleaseDate.UTC().Format(time.RFC3339)
+	}
+	return reply(map[string]interface{}{"ok": true, "version": res.DisplayVersion, "date": date})
+}
+
 // ---------------------------------------------------------------- download
 
 func setDL(f func(s *downloadState)) {
